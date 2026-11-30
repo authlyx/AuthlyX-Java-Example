@@ -56,16 +56,24 @@ public final class Main
         {
             switch (choice)
             {
-            case "1" -> {
+            case "1":
+            {
                 String username = ask("Username");
                 app.login(username, password()).join();
+                break;
             }
-            case "2" -> app.login(ask("License key")).join();
-            case "3" -> app.deviceLogin().join();
-            case "0", "" -> {
+            case "2":
+                app.login(ask("License key")).join();
+                break;
+            case "3":
+                app.deviceLogin().join();
+                break;
+            case "0": case "":
+            {
                 return null;
             }
-            default -> {
+            default:
+            {
                 return "Choose 1, 2, 3 or 0.";
             }
             }
@@ -93,44 +101,63 @@ public final class Main
         {
             switch (choice)
             {
-            case "0", "" -> {
+            case "0": case "":
+            {
                 return null;
             }
-            case "1" -> showAccount(user);
-            case "2" -> {
+            case "1":
+                showAccount(user);
+                break;
+            case "2":
+            {
                 String name = ask("Variable name");
                 AuthlyX.Result result = run(app.getVariable(name), "Variable");
                 row("Name", name);
                 row("Value", text(result.data().path("value")));
+                break;
             }
-            case "3" -> {
+            case "3":
+            {
                 String name = ask("Variable name");
                 String value = ask("New value");
                 System.out.println(run(app.updateVariable(name, value), "Update a variable").message());
+                break;
             }
-            case "4" -> {
+            case "4":
+            {
                 AuthlyX.Result features = app.getFeatures().join();
                 AuthlyX.Result metadata = run(app.getAllMetadata(), "Features and metadata");
                 showList("Features", features.data().path("features"), "No features on this plan.");
                 System.out.println();
                 showList("Metadata", metadata.data().path("metadata"), "No metadata.");
+                break;
             }
-            case "5" -> {
+            case "5":
+            {
                 String name = ask("Script name");
                 AuthlyX.Result result = run(app.getScript(name, null), "Script: " + name);
                 System.out.println(text(result.data().path("content")));
+                break;
             }
-            case "6" -> System.out.println(run(app.checkSession(), "Session").message());
-            case "7" -> {
+            case "6":
+                System.out.println(run(app.checkSession(), "Session").message());
+                break;
+            case "7":
+            {
                 String message = ask("Log message");
                 System.out.println(run(app.log(message), "Send a log").message());
+                break;
             }
-            case "8" -> System.out.println(run(app.saveOfflineAccess(), "Offline access").message());
-            case "9" -> {
+            case "8":
+                System.out.println(run(app.saveOfflineAccess(), "Offline access").message());
+                break;
+            case "9":
+            {
                 app.logout().join();
                 return "You are signed out.";
             }
-            default -> {
+            default:
+            {
                 return "Choose one of the listed options.";
             }
             }
@@ -156,12 +183,18 @@ public final class Main
         title("Account details");
         switch (user.path("type").asText())
         {
-        case "license" -> row("License key", text(user.path("name")));
-        case "device" -> row("Device", text(user.path("name")));
-        default -> {
+        case "license":
+            row("License key", text(user.path("name")));
+            break;
+        case "device":
+            row("Device", text(user.path("name")));
+            break;
+        default:
+        {
             row("Username", text(user.path("name")));
             if (!user.path("licenseKey").asText().isEmpty())
                 row("License key", user.path("licenseKey").asText());
+            break;
         }
         }
         row("Email", text(user.path("email")));

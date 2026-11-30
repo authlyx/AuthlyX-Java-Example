@@ -7,7 +7,7 @@ Full documentation: https://docs.authlyx.dev
 ## Requirements
 
 - Windows
-- Java 17 or newer
+- Java 8 or newer
 - Maven
 
 ## Run the example

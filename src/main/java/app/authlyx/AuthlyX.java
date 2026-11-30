@@ -1,4 +1,4 @@
-// AuthlyX Java SDK Version 3.0 BETA
+// AuthlyX Java SDK Version 3.1
 package app.authlyx;
 
 import com.fasterxml.jackson.databind.*;
@@ -6,7 +6,6 @@ import com.fasterxml.jackson.databind.node.*;
 import java.io.*;
 import java.io.IOException;
 import java.net.*;
-import java.net.http.*;
 import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -23,6 +22,8 @@ import java.util.concurrent.atomic.*;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
+import org.bouncycastle.crypto.signers.Ed25519Signer;
 
 public final class AuthlyX implements AutoCloseable
 {
@@ -57,9 +58,61 @@ public final class AuthlyX implements AutoCloseable
         }
     }
 
-    public record
-        Result(boolean success, String code, String message, JsonNode data, String requestId)
+    public static final class Result
     {
+        private final boolean success;
+        private final String code, message, requestId;
+        private final JsonNode data;
+
+        public Result(boolean success, String code, String message, JsonNode data, String requestId)
+        {
+            this.success = success;
+            this.code = code;
+            this.message = message;
+            this.data = data;
+            this.requestId = requestId;
+        }
+
+        public boolean success()
+        {
+            return success;
+        }
+
+        public String code()
+        {
+            return code;
+        }
+
+        public String message()
+        {
+            return message;
+        }
+
+        public JsonNode data()
+        {
+            return data;
+        }
+
+        public String requestId()
+        {
+            return requestId;
+        }
+
+        @Override public boolean equals(Object other)
+        {
+            if (!(other instanceof Result))
+                return false;
+            Result that = (Result)other;
+            return success == that.success && Objects.equals(code, that.code) &&
+                Objects.equals(message, that.message) && Objects.equals(data, that.data) &&
+                Objects.equals(requestId, that.requestId);
+        }
+
+        @Override public int hashCode()
+        {
+            return Objects.hash(success, code, message, data, requestId);
+        }
+
         public boolean ok()
         {
             return success;
@@ -92,8 +145,8 @@ public final class AuthlyX implements AutoCloseable
     {
         public String heartbeat;
         public String appKey, version, systemId, endpoint, buildHash = "";
-        public Map<String, String> responseKeys = Map.of(), offlineKeys = Map.of(),
-                                   scriptKeys = Map.of();
+        public Map<String, String> responseKeys = Collections.emptyMap(), offlineKeys = Collections.emptyMap(),
+                                   scriptKeys = Collections.emptyMap();
         public ProtectedStore storage;
         public Duration requestBudget = Duration.ofSeconds(8);
         public boolean manualHeartbeat = false, allowLocalHttp = false, updatePrompt = true;
@@ -102,8 +155,7 @@ public final class AuthlyX implements AutoCloseable
     }
 
     private final Options o;
-    private final HttpClient http;
-    private final PrivateKey key;
+    private final Ed25519PrivateKeyParameters key;
     private final String publicPem, keyHash, prefix;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "authlyx-v3");
@@ -128,7 +180,7 @@ public final class AuthlyX implements AutoCloseable
     private double heartbeatSeconds = 600, jitterSeconds = 15;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Set<String> REVOKED =
-        Set.of("SESSION_EXPIRED", "ACCESS_REVOKED", "APP_PAUSED", "ACCESS_EXPIRED", "ACCESS_DENIED",
+        setOf("SESSION_EXPIRED", "ACCESS_REVOKED", "APP_PAUSED", "ACCESS_EXPIRED", "ACCESS_DENIED",
                "IP_BLACKLISTED", "IP_NOT_WHITELISTED", "SID_BLACKLISTED", "SID_NOT_WHITELISTED",
                "VERSION_NOT_ALLOWED", "HASH_NOT_ALLOWED", "COUNTRY_BLOCKED", "VPN_NOT_ALLOWED",
                "DEVICE_NOT_ALLOWED", "INVALID_CREDENTIALS",
@@ -161,7 +213,7 @@ public final class AuthlyX implements AutoCloseable
     {
         try
         {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
+            return hex(MessageDigest.getInstance("SHA-256").digest(value));
         }
         catch (GeneralSecurityException e)
         {
@@ -205,7 +257,7 @@ public final class AuthlyX implements AutoCloseable
 
     private static String deviceText(String value)
     {
-        var text = new StringBuilder();
+        StringBuilder text = new StringBuilder();
         for (char c : (value == null ? "" : value).toCharArray())
             if (c >= ' ' && c <= '~' && "<>&".indexOf(c) < 0 && c != (char)34 && c != (char)92)
                 text.append(c);
@@ -215,14 +267,19 @@ public final class AuthlyX implements AutoCloseable
 
     private static String chassisType(int chassis)
     {
-        return switch (chassis)
+        switch (chassis)
         {
-            case 8, 9, 10, 14, 31, 32 -> "Windows laptop";
-            case 30 -> "Windows tablet";
-            case 17, 23, 28, 29 -> "Windows server";
-            case 3, 4, 5, 6, 7, 13, 15, 16, 24, 35, 36 -> "Windows desktop";
-            default -> "Windows";
-        };
+            case 8: case 9: case 10: case 14: case 31: case 32:
+                return "Windows laptop";
+            case 30:
+                return "Windows tablet";
+            case 17: case 23: case 28: case 29:
+                return "Windows server";
+            case 3: case 4: case 5: case 6: case 7: case 13: case 15: case 16: case 24: case 35: case 36:
+                return "Windows desktop";
+            default:
+                return "Windows";
+        }
     }
 
     private static LinkedHashMap<String, Object> readDevice()
@@ -234,15 +291,15 @@ public final class AuthlyX implements AutoCloseable
             {
                 Process process = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
                                                      "-WindowStyle", "Hidden", "-Command", DEVICE_SCRIPT)
-                                      .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                      .redirectError(ProcessBuilder.Redirect.to(new File("NUL")))
                                       .start();
                 process.getOutputStream().close();
                 List<String> lines =
-                    new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+                    Arrays.asList(new String(readAll(process.getInputStream(), Integer.MAX_VALUE), StandardCharsets.UTF_8).split("\\r?\\n"));
                 process.waitFor(10, TimeUnit.SECONDS);
                 baseboard = lines.size() > 0 ? lines.get(0) : "";
                 uuid = lines.size() > 1 ? lines.get(1) : "";
-                if (lines.size() > 2 && !lines.get(2).isBlank())
+                if (lines.size() > 2 && !lines.get(2).trim().isEmpty())
                     type = chassisType(Integer.parseInt(lines.get(2).trim()));
             }
             catch (IOException | NumberFormatException error)
@@ -259,7 +316,7 @@ public final class AuthlyX implements AutoCloseable
 
     private static LinkedHashMap<String, Object> obj(Object... values)
     {
-        var result = new LinkedHashMap<String, Object>();
+        LinkedHashMap<String, Object> result = new LinkedHashMap<String, Object>();
         for (int i = 0; i < values.length; i += 2)
             result.put((String)values[i], values[i + 1]);
         return result;
@@ -282,21 +339,29 @@ public final class AuthlyX implements AutoCloseable
         return node.path(name).asText("");
     }
 
-    private static PublicKey publicKey(String pem) throws GeneralSecurityException
+    private static final byte[] SPKI = unhex("302a300506032b6570032100");
+
+    private static byte[] publicDer(String pem) throws GeneralSecurityException
     {
-        return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(
-            Base64.getMimeDecoder().decode(pem.replace("-----BEGIN PUBLIC KEY-----", "")
-                                               .replace("-----END PUBLIC KEY-----", ""))));
+        byte[] der = Base64.getMimeDecoder().decode(pem.replace("-----BEGIN PUBLIC KEY-----", "")
+                                                        .replace("-----END PUBLIC KEY-----", ""));
+        if (der.length != 44 || !Arrays.equals(Arrays.copyOf(der, 12), SPKI))
+            throw new InvalidKeyException();
+        return der;
     }
 
     private static boolean verify(String pem, String payload, String signature)
     {
         try
         {
-            var verifier = Signature.getInstance("Ed25519");
-            verifier.initVerify(publicKey(pem));
-            verifier.update(payload.getBytes(StandardCharsets.UTF_8));
-            return verifier.verify(Base64.getDecoder().decode(signature));
+            byte[] sig = Base64.getDecoder().decode(signature);
+            if (sig.length != 64)
+                return false;
+            Ed25519Signer verifier = new Ed25519Signer();
+            verifier.init(false, new Ed25519PublicKeyParameters(publicDer(pem), 12));
+            byte[] message = payload.getBytes(StandardCharsets.UTF_8);
+            verifier.update(message, 0, message.length);
+            return verifier.verifySignature(sig);
         }
         catch (Exception e)
         {
@@ -304,16 +369,74 @@ public final class AuthlyX implements AutoCloseable
         }
     }
 
+    static String hex(byte[] value)
+    {
+        char[] digits = "0123456789abcdef".toCharArray(), out = new char[value.length * 2];
+        for (int i = 0; i < value.length; i++)
+        {
+            out[i * 2] = digits[(value[i] >> 4) & 15];
+            out[i * 2 + 1] = digits[value[i] & 15];
+        }
+        return new String(out);
+    }
+
+    static byte[] unhex(String value)
+    {
+        byte[] out = new byte[value.length() / 2];
+        for (int i = 0; i < out.length; i++)
+            out[i] = (byte)Integer.parseInt(value.substring(i * 2, i * 2 + 2), 16);
+        return out;
+    }
+
+    static Set<String> setOf(String... values)
+    {
+        return Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(values)));
+    }
+
+    static Map<String, String> mapOf(String key, String value)
+    {
+        return Collections.singletonMap(key, value);
+    }
+
+    static byte[] readAll(InputStream in, int limit) throws IOException
+    {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int read;
+        while (out.size() < limit &&
+               (read = in.read(buffer, 0, Math.min(buffer.length, limit - out.size()))) != -1)
+            out.write(buffer, 0, read);
+        return out.toByteArray();
+    }
+
+    static <T> CompletableFuture<T> failed(Throwable error)
+    {
+        CompletableFuture<T> future = new CompletableFuture<T>();
+        future.completeExceptionally(error);
+        return future;
+    }
+
+    static String strip(String value)
+    {
+        int start = 0, end = value.length();
+        while (start < end && Character.isWhitespace(value.codePointAt(start)))
+            start += Character.charCount(value.codePointAt(start));
+        while (end > start && Character.isWhitespace(value.codePointBefore(end)))
+            end -= Character.charCount(value.codePointBefore(end));
+        return value.substring(start, end);
+    }
+
     private String sign(String payload)
     {
         try
         {
-            var signer = Signature.getInstance("Ed25519");
-            signer.initSign(key);
-            signer.update(payload.getBytes(StandardCharsets.UTF_8));
-            return Base64.getEncoder().encodeToString(signer.sign());
+            Ed25519Signer signer = new Ed25519Signer();
+            signer.init(true, key);
+            byte[] message = payload.getBytes(StandardCharsets.UTF_8);
+            signer.update(message, 0, message.length);
+            return Base64.getEncoder().encodeToString(signer.generateSignature());
         }
-        catch (GeneralSecurityException e)
+        catch (RuntimeException e)
         {
             throw fail("SIGNING_FAILED", "The installation signature could not be created.",
                        "security");
@@ -333,7 +456,7 @@ public final class AuthlyX implements AutoCloseable
                 throw new IllegalStateException("Supply a platform system ID through Options.");
             Process process =
                 new ProcessBuilder(
-                    Path.of(System.getenv("SystemRoot"), "System32", "whoami.exe").toString(),
+                    Paths.get(System.getenv("SystemRoot"), "System32", "whoami.exe").toString(),
                     "/user", "/fo", "csv", "/nh")
                     .redirectErrorStream(true)
                     .start();
@@ -343,8 +466,8 @@ public final class AuthlyX implements AutoCloseable
                 throw new IOException("SID lookup timed out.");
             }
             String output =
-                new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            var match = java.util.regex.Pattern.compile("S-1-\\d+(?:-\\d+)+").matcher(output);
+                new String(readAll(process.getInputStream(), Integer.MAX_VALUE), StandardCharsets.UTF_8);
+            java.util.regex.Matcher match = java.util.regex.Pattern.compile("S-1-\\d+(?:-\\d+)+").matcher(output);
             if (process.exitValue() != 0 || !match.find())
                 throw new IOException("Windows SID unavailable.");
             return match.group();
@@ -371,19 +494,19 @@ public final class AuthlyX implements AutoCloseable
         try
         {
             o.storage =
-                new WindowsProtectedStore(Path.of(System.getenv("LOCALAPPDATA"), "AuthlyX", "v3"));
+                new WindowsProtectedStore(Paths.get(System.getenv("LOCALAPPDATA"), "AuthlyX", "v3"));
         }
         catch (IOException error)
         {
             throw fail("STORAGE_UNAVAILABLE", "Could not open protected storage.", "storage");
         }
         o.responseKeys =
-            Map.of("2318305346828e7b61e0447bfc4b3daac50dcda1b425814120ee3d6947609052",
+            mapOf("2318305346828e7b61e0447bfc4b3daac50dcda1b425814120ee3d6947609052",
                    "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAaXXIKXRn0uPJ16wc4SX1GLArAGTAPeVhreGxp4f9/6Q=\n-----END PUBLIC KEY-----\n");
         o.offlineKeys =
-            Map.of("d3ea94e9f098eece181306689713c9f4d984c0321948fbd0007ef471bcf5b7d2",
+            mapOf("d3ea94e9f098eece181306689713c9f4d984c0321948fbd0007ef471bcf5b7d2",
                    "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7d2GrJ8SIUFor6bZuXo0NCX2k9SkHVz5PxOZDut3ydk=\n-----END PUBLIC KEY-----\n");
-        o.scriptKeys = Map.of("5aec455eb0b10697",
+        o.scriptKeys = mapOf("5aec455eb0b10697",
                               "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA0zpUhvFdbX95R1Q0+105MZsJr0IJ/yFTNxSiUwqfFH0=\n-----END PUBLIC KEY-----\n");
         return o;
     }
@@ -391,7 +514,7 @@ public final class AuthlyX implements AutoCloseable
     public AuthlyX(Options source)
     {
         URI url = URI.create(source.endpoint);
-        boolean local = Set.of("localhost", "127.0.0.1", "[::1]", "::1").contains(url.getHost());
+        boolean local = setOf("localhost", "127.0.0.1", "[::1]", "::1").contains(url.getHost());
         if (url.getRawUserInfo() != null || url.getQuery() != null || url.getFragment() != null ||
             (!url.getPath().isEmpty() && !url.getPath().equals("/")) ||
             (!url.getScheme().equals("https") &&
@@ -409,9 +532,9 @@ public final class AuthlyX implements AutoCloseable
         o.systemId = source.systemId;
         o.endpoint = url.getScheme() + "://" + url.getRawAuthority();
         o.buildHash = source.buildHash;
-        o.responseKeys = Map.copyOf(source.responseKeys);
-        o.offlineKeys = Map.copyOf(source.offlineKeys);
-        o.scriptKeys = Map.copyOf(source.scriptKeys);
+        o.responseKeys = Collections.unmodifiableMap(new HashMap<String, String>(source.responseKeys));
+        o.offlineKeys = Collections.unmodifiableMap(new HashMap<String, String>(source.offlineKeys));
+        o.scriptKeys = Collections.unmodifiableMap(new HashMap<String, String>(source.scriptKeys));
         o.storage = source.storage;
         o.requestBudget = source.requestBudget;
         if (source.heartbeat != null && !source.heartbeat.equals("server") &&
@@ -433,16 +556,11 @@ public final class AuthlyX implements AutoCloseable
                 throw new IOException();
             if (saved == null)
                 o.storage.save(identityName, Base64.getEncoder().encodeToString(seed));
-            byte[] raw = new Ed25519PrivateKeyParameters(seed, 0).generatePublicKey().getEncoded();
+            key = new Ed25519PrivateKeyParameters(seed, 0);
             byte[] der = ByteBuffer.allocate(44)
-                             .put(HexFormat.of().parseHex("302a300506032b6570032100"))
-                             .put(raw)
+                             .put(SPKI)
+                             .put(key.generatePublicKey().getEncoded())
                              .array();
-            key = KeyFactory.getInstance("Ed25519").generatePrivate(new PKCS8EncodedKeySpec(
-                ByteBuffer.allocate(48)
-                    .put(HexFormat.of().parseHex("302e020100300506032b657004220420"))
-                    .put(seed)
-                    .array()));
             Arrays.fill(seed, (byte)0);
             publicPem = "-----BEGIN PUBLIC KEY-----\n" + Base64.getEncoder().encodeToString(der) +
                         "\n-----END PUBLIC KEY-----\n";
@@ -453,10 +571,6 @@ public final class AuthlyX implements AutoCloseable
             throw fail("STORAGE_INVALID", "Protected SDK state could not be read or saved.",
                        "storage");
         }
-        http = HttpClient.newBuilder()
-                   .followRedirects(HttpClient.Redirect.NEVER)
-                   .connectTimeout(o.requestBudget)
-                   .build();
     }
 
     private static final class Operation
@@ -486,10 +600,10 @@ public final class AuthlyX implements AutoCloseable
     private <T> CompletableFuture<T> async(Function<Operation, T> action, boolean alwaysRun)
     {
         if (disposed)
-            return CompletableFuture.failedFuture(
+            return failed(
                 fail("DISPOSED", "This client is disposed.", "cancelled"));
-        var context = new Operation();
-        var future = new CompletableFuture<T>();
+        Operation context = new Operation();
+        CompletableFuture<T> future = new CompletableFuture<T>();
         operations.add(context);
         future.whenComplete((v, e) -> {
             if (future.isCancelled())
@@ -552,8 +666,8 @@ public final class AuthlyX implements AutoCloseable
 
     private static String slotOf(String type, String username, String license)
     {
-        String id = type.equals("user")      ? username.strip().toLowerCase(Locale.ROOT)
-                    : type.equals("license") ? license.strip()
+        String id = type.equals("user")      ? strip(username).toLowerCase(Locale.ROOT)
+                    : type.equals("license") ? strip(license)
                                              : "";
         return hash(type + "\n" + id);
     }
@@ -562,7 +676,7 @@ public final class AuthlyX implements AutoCloseable
     {
         try
         {
-            var spec = new javax.crypto.spec.PBEKeySpec(secret.toCharArray(), salt, 120000, 256);
+            javax.crypto.spec.PBEKeySpec spec = new javax.crypto.spec.PBEKeySpec(secret.toCharArray(), salt, 120000, 256);
             return Base64.getEncoder().encodeToString(
                 javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
                     .generateSecret(spec)
@@ -740,7 +854,7 @@ public final class AuthlyX implements AutoCloseable
             String id = text(proof, "keyId"), pem = o.responseKeys.get(id),
                    payload = text(proof, "signedPayload");
             if (pem == null || payload.length() > 2000000 ||
-                !hash(publicKey(pem).getEncoded()).equals(id) ||
+                !hash(publicDer(pem)).equals(id) ||
                 !verify(pem, payload, text(proof, "signature")))
                 throw new IOException();
             JsonNode signed = JSON.readTree(payload);
@@ -766,49 +880,89 @@ public final class AuthlyX implements AutoCloseable
         }
     }
 
-    private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]>
+    private static final class Reply
     {
-        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        private Flow.Subscription subscription;
+        final int status;
+        final String retryAfter;
+        final byte[] body;
 
-        public CompletionStage<byte[]> getBody()
+        Reply(int status, String retryAfter, byte[] body)
         {
-            return result;
+            this.status = status;
+            this.retryAfter = retryAfter;
+            this.body = body;
         }
+    }
 
-        public void onSubscribe(Flow.Subscription value)
-        {
-            subscription = value;
-            value.request(Long.MAX_VALUE);
-        }
+    private static final ExecutorService WIRE = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "authlyx-http");
+        thread.setDaemon(true);
+        return thread;
+    });
 
-        public void onNext(List<ByteBuffer> values)
+    private CompletableFuture<Reply> post(String path, Map<String, String> headers, byte[] body,
+                                          long remaining)
+    {
+        AtomicReference<HttpURLConnection> live = new AtomicReference<HttpURLConnection>();
+        CompletableFuture<Reply> future = new CompletableFuture<Reply>()
         {
-            for (var value : values)
+            @Override public boolean cancel(boolean interrupt)
             {
-                if (bytes.size() + value.remaining() > 2000000)
+                boolean done = super.cancel(interrupt);
+                HttpURLConnection connection = live.get();
+                if (connection != null)
+                    connection.disconnect();
+                return done;
+            }
+        };
+        WIRE.execute(() -> {
+            HttpURLConnection connection = null;
+            try
+            {
+                connection = (HttpURLConnection)URI.create(o.endpoint + path).toURL().openConnection();
+                live.set(connection);
+                if (future.isDone())
+                    return;
+                int millis = (int)Math.max(1, Math.min(Integer.MAX_VALUE,
+                                                       TimeUnit.NANOSECONDS.toMillis(remaining)));
+                connection.setInstanceFollowRedirects(false);
+                connection.setUseCaches(false);
+                connection.setConnectTimeout(millis);
+                connection.setReadTimeout(millis);
+                connection.setRequestMethod("POST");
+                connection.setDoOutput(true);
+                for (Map.Entry<String, String> header : headers.entrySet())
+                    connection.setRequestProperty(header.getKey(), header.getValue());
+                try (OutputStream out = connection.getOutputStream())
                 {
-                    subscription.cancel();
-                    result.completeExceptionally(
+                    out.write(body);
+                }
+                int status = connection.getResponseCode();
+                InputStream stream =
+                    status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                byte[] bytes = new byte[0];
+                if (stream != null)
+                    try (InputStream in = stream)
+                    {
+                        bytes = readAll(in, 2000001);
+                    }
+                if (bytes.length > 2000000)
+                {
+                    connection.disconnect();
+                    future.completeExceptionally(
                         fail("RESPONSE_INVALID", "The server response is too large.", "security"));
                     return;
                 }
-                byte[] chunk = new byte[value.remaining()];
-                value.get(chunk);
-                bytes.writeBytes(chunk);
+                future.complete(new Reply(status, connection.getHeaderField("Retry-After"), bytes));
             }
-        }
-
-        public void onError(Throwable error)
-        {
-            result.completeExceptionally(error);
-        }
-
-        public void onComplete()
-        {
-            result.complete(bytes.toByteArray());
-        }
+            catch (Throwable error)
+            {
+                if (connection != null)
+                    connection.disconnect();
+                future.completeExceptionally(error);
+            }
+        });
+        return future;
     }
 
     private Result request(Operation context, String path, Object data, boolean auth, boolean retry)
@@ -821,28 +975,29 @@ public final class AuthlyX implements AutoCloseable
         for (int attempt = 0;; attempt++)
         {
             context.check();
-            String nonce = HexFormat.of().formatHex(random(24)), stamp = Long.toString(now());
+            String nonce = hex(random(24)), stamp = Long.toString(now());
             try
             {
                 long remaining = until - System.nanoTime();
                 if (remaining <= 0)
                     throw new TimeoutException();
-                var builder = HttpRequest.newBuilder(URI.create(o.endpoint + path))
-                                  .timeout(Duration.ofNanos(remaining))
-                                  .header("Content-Type", "application/json")
-                                  .header("X-AuthlyX-Nonce", nonce)
-                                  .POST(HttpRequest.BodyPublishers.ofString(body));
+                Map<String, String> headers = new LinkedHashMap<String, String>();
+                headers.put("Content-Type", "application/json");
+                headers.put("User-Agent", "AuthlyX-Java/3.1");
+                headers.put("X-AuthlyX-Nonce", nonce);
                 if (auth)
-                    builder.header("Authorization", "Bearer " + token)
-                        .header("X-AuthlyX-Timestamp", stamp)
-                        .header(
-                            "X-AuthlyX-Signature",
-                            sign(json(obj("type", "authlyx.request.v3", "method", "POST", "path",
-                                          path, "bodySha256", hash(body), "nonce", nonce,
-                                          "timestamp", stamp, "tokenHash", hash(token)))));
-                var wire = http.sendAsync(builder.build(), ignored -> new LimitedBody());
+                {
+                    headers.put("Authorization", "Bearer " + token);
+                    headers.put("X-AuthlyX-Timestamp", stamp);
+                    headers.put("X-AuthlyX-Signature",
+                                sign(json(obj("type", "authlyx.request.v3", "method", "POST", "path",
+                                              path, "bodySha256", hash(body), "nonce", nonce,
+                                              "timestamp", stamp, "tokenHash", hash(token)))));
+                }
+                CompletableFuture<Reply> wire =
+                    post(path, headers, body.getBytes(StandardCharsets.UTF_8), remaining);
                 context.wire = wire;
-                HttpResponse<byte[]> response;
+                Reply response;
                 try
                 {
                     response = wire.get(remaining, TimeUnit.NANOSECONDS);
@@ -860,30 +1015,30 @@ public final class AuthlyX implements AutoCloseable
                 JsonNode outer;
                 try
                 {
-                    outer = JSON.readTree(response.body());
+                    outer = JSON.readTree(response.body);
                 }
                 catch (Exception e)
                 {
                     throw fail(
-                        response.statusCode() >= 500 ? "SERVICE_UNAVAILABLE" : "RESPONSE_INVALID",
-                        response.statusCode() >= 500 ? "The service is temporarily unavailable."
+                        response.status >= 500 ? "SERVICE_UNAVAILABLE" : "RESPONSE_INVALID",
+                        response.status >= 500 ? "The service is temporarily unavailable."
                                                      : "The server response is not valid JSON.",
-                        response.statusCode() >= 500 ? "network" : "security");
+                        response.status >= 500 ? "network" : "security");
                 }
-                if (!outer.has("verification") && response.statusCode() >= 500)
+                if (!outer.has("verification") && response.status >= 500)
                     throw fail("SERVICE_UNAVAILABLE", "The service is temporarily unavailable.",
                                "network");
-                Result result = verified(outer, response.statusCode(), path, body, nonce);
+                Result result = verified(outer, response.status, path, body, nonce);
                 connection("online");
-                if (!result.success() || response.statusCode() >= 400)
+                if (!result.success() || response.status >= 400)
                 {
-                    String kind = response.statusCode() == 429 || response.statusCode() >= 500
+                    String kind = response.status == 429 || response.status >= 500
                                       ? "network"
                                       : "server";
                     if (retry && attempt < 2 &&
                         (kind.equals("network") || result.code().equals("REQUEST_TIME_INVALID")))
                     {
-                        String after = response.headers().firstValue("Retry-After").orElse("");
+                        String after = response.retryAfter == null ? "" : response.retryAfter;
                         long delay = 150;
                         try
                         {
@@ -909,7 +1064,7 @@ public final class AuthlyX implements AutoCloseable
                         }
                     }
                     throw new SdkException(result.code(), result.message(), kind,
-                                           response.statusCode(), result.requestId(), result.data());
+                                           response.status, result.requestId(), result.data());
                 }
                 return result;
             }
@@ -943,8 +1098,9 @@ public final class AuthlyX implements AutoCloseable
             }
             catch (ExecutionException e)
             {
-                if (e.getCause() instanceof SdkException failure)
+                if (e.getCause() instanceof SdkException)
                 {
+                    SdkException failure = (SdkException)e.getCause();
                     invalidate(failure);
                     throw failure;
                 }
@@ -988,8 +1144,9 @@ public final class AuthlyX implements AutoCloseable
                 Throwable cause = thrown instanceof CompletionException && thrown.getCause() != null
                                       ? thrown.getCause()
                                       : thrown;
-                if (!(cause instanceof SdkException error))
-                    return CompletableFuture.<Result>failedFuture(cause);
+                if (!(cause instanceof SdkException))
+                    return AuthlyX.<Result>failed(cause);
+                SdkException error = (SdkException)cause;
                 if (error.kind.equals("network"))
                     return hasOfflineAccess().thenApply(
                         saved -> saved
@@ -1000,7 +1157,7 @@ public final class AuthlyX implements AutoCloseable
                                                   "Could not connect to AuthlyX. Check your internet connection.",
                                                   null, error.requestId == null ? "" : error.requestId));
                 if (!error.kind.equals("server"))
-                    return CompletableFuture.<Result>failedFuture(error);
+                    return AuthlyX.<Result>failed(error);
                 String[] prompt = updatePrompt(error.data, error.code, error.getMessage());
                 Result failed = new Result(false, error.code, error.getMessage(), error.data,
                                            error.requestId == null ? "" : error.requestId);
@@ -1051,10 +1208,10 @@ public final class AuthlyX implements AutoCloseable
         try
         {
             boolean link = !prompt[2].isEmpty();
-            var pane = new javax.swing.JOptionPane(
+            javax.swing.JOptionPane pane = new javax.swing.JOptionPane(
                 prompt[1], javax.swing.JOptionPane.INFORMATION_MESSAGE,
                 link ? javax.swing.JOptionPane.YES_NO_OPTION : javax.swing.JOptionPane.DEFAULT_OPTION);
-            var dialog = pane.createDialog(prompt[0]);
+            javax.swing.JDialog dialog = pane.createDialog(prompt[0]);
             dialog.setAlwaysOnTop(true);
             dialog.setVisible(true);
             dialog.dispose();
@@ -1133,7 +1290,7 @@ public final class AuthlyX implements AutoCloseable
                     throw e;
                 return offlineLogin(type, username, password, license);
             }
-            var operation = obj("type", type, "appKey", o.appKey, "version", o.version, "sid",
+            LinkedHashMap<String, Object> operation = obj("type", type, "appKey", o.appKey, "version", o.version, "sid",
                                 o.systemId, "hash", o.buildHash, "username", username, "password",
                                 password, "licenseKey", license, "device", deviceDetails());
             String signature =
@@ -1251,9 +1408,9 @@ public final class AuthlyX implements AutoCloseable
                         ? failure.getCause()
                         : failure;
                 return new Result(false,
-                                  error instanceof SdkException sdk ? sdk.code : "CLIENT_ERROR",
+                                  error instanceof SdkException ? ((SdkException)error).code : "CLIENT_ERROR",
                                   error.getMessage(), NullNode.instance,
-                                  error instanceof SdkException sdk ? sdk.requestId : "");
+                                  error instanceof SdkException ? ((SdkException)error).requestId : "");
             })
             .thenAccept(callback);
     }
@@ -1335,7 +1492,7 @@ public final class AuthlyX implements AutoCloseable
 
     public CompletableFuture<Result> getScript(String name, Integer revision)
     {
-        var data = obj("name", name);
+        LinkedHashMap<String, Object> data = obj("name", name);
         if (revision != null)
             data.put("revision", revision);
         return protectedCall("/v3/scripts/get", data, true).thenApply(result -> {
@@ -1437,7 +1594,7 @@ public final class AuthlyX implements AutoCloseable
             long issued = claims.path("issuedAt").asLong(Long.MAX_VALUE),
                  expires = claims.path("expiresAt").asLong(Long.MIN_VALUE),
                  current = recordNow(record);
-            return pem != null && hash(publicKey(pem).getEncoded()).equals(id) &&
+            return pem != null && hash(publicDer(pem)).equals(id) &&
                 verify(pem, payload, text(permit, "signature")) &&
                 text(claims, "type").equals("authlyx.offline.v1") &&
                 text(claims, "appId").equals(text(record, "appId")) &&
@@ -1568,7 +1725,7 @@ public final class AuthlyX implements AutoCloseable
             return;
         disposed = true;
         stopHeartbeat();
-        for (var operation : operations)
+        for (Operation operation : operations)
             operation.cancel();
         scheduler.shutdownNow();
         worker.shutdown();
@@ -1638,21 +1795,21 @@ public final class AuthlyX implements AutoCloseable
         {
             Process process = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
                                                  "-WindowStyle", "Hidden", "-Command", SCRIPT)
-                                  .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                  .redirectError(ProcessBuilder.Redirect.to(new File("NUL")))
                                   .start();
             try
             {
-                try (var stream = process.getOutputStream())
+                try (OutputStream stream = process.getOutputStream())
                 {
-                    stream.write(AuthlyX.JSON.writeValueAsBytes(Map.of(
+                    stream.write(AuthlyX.JSON.writeValueAsBytes(AuthlyX.obj(
                         "mode", mode, "value", Base64.getEncoder().encodeToString(value), "entropy",
                         Base64.getEncoder().encodeToString(
                             name.getBytes(StandardCharsets.UTF_8)))));
                 }
-                var output = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                java.util.concurrent.CompletableFuture<byte[]> output = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                     try
                     {
-                        return process.getInputStream().readNBytes(1500000);
+                        return readAll(process.getInputStream(), 1500000);
                     }
                     catch (IOException e)
                     {
